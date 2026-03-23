@@ -1,0 +1,825 @@
+import express from "express";
+import path from "path";
+import { fileURLToPath } from "url";
+import * as cheerio from "cheerio";
+import { createAIClient } from "./openai.js";
+import { buildHoldingsWorkbook } from "./excelWorkbook.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+app.use(express.json());
+app.use(express.static(path.join(__dirname, "public")));
+
+const UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+function parseNum(text) {
+  if (text == null) return null;
+  const s = String(text).replace(/,/g, "").replace(/%/g, "").trim();
+  if (s === "" || s === "---") return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+function extractHtmlFromApidata(body) {
+  const start = body.indexOf('content:"');
+  const end = body.indexOf('",arryear:');
+  if (start === -1 || end === -1 || end <= start) return null;
+  return body.slice(start + 9, end);
+}
+
+function parseReportDateFromH4($, h4) {
+  const t = $(h4).find("font.px12").first().text().trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(t)) return t;
+  const m = $(h4).text().match(/(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : "";
+}
+
+/**
+ * 解析单张持仓表 tbody。
+ * 说明：天天基金 `jjcc` 接口若带 `quarter=`，同一 `year` 下无论 quarter 取何值，返回的往往是同一份年报 HTML，
+ * 标题会固定成「N年4季度」。正确做法是按「年」请求，且不要传 quarter（与 AkShare `fund_portfolio_hold_em` 一致），
+ * 一次响应里通过多个 `h4.t` 分段包含该年 Q1-Q4。
+ */
+function parseGpdmListFromTable($, table) {
+  const gpdmDiv = table.nextAll("[id=gpdmList]").first();
+  if (!gpdmDiv.length) return [];
+  const text = gpdmDiv.text().trim();
+  if (!text) return [];
+  return text.split(",").map((s) => s.trim()).filter(Boolean);
+}
+
+function extractEastSecidFromHref(href) {
+  if (!href) return null;
+  const m =
+    href.match(/unify\/r\/(\d+\.\d+)/i) || href.match(/\/r\/(\d+\.\d+)/i);
+  return m ? m[1] : null;
+}
+
+function extractEastSecidFromHoldingsRow($, tds) {
+  for (let i = 1; i <= 2; i++) {
+    if (!tds[i]) continue;
+    const anchors = $(tds[i]).find("a[href]");
+    for (let j = 0; j < anchors.length; j++) {
+      const href = $(anchors[j]).attr("href") || "";
+      if (href.includes("quote.eastmoney") || href.includes("unify")) {
+        const secid = extractEastSecidFromHref(href);
+        if (secid) return secid;
+      }
+    }
+  }
+  return null;
+}
+
+function parseTableRows($, table, col, secidList = null) {
+  const rows = [];
+  let rowIndex = 0;
+  table.find("tbody tr").each((_, tr) => {
+    const tds = $(tr).find("td");
+    if (tds.length < 5) return;
+    const seq = $(tds[0]).text().replace(/\*/g, "").trim();
+    if (!/^\d+$/.test(seq)) return;
+    const stockCode = $(tds[1]).text().trim();
+    const stockName = $(tds[2]).text().trim();
+    let eastSecid =
+      secidList && secidList[rowIndex]
+        ? secidList[rowIndex]
+        : extractEastSecidFromHoldingsRow($, tds);
+    rowIndex += 1;
+    let pct;
+    let shares;
+    let mv;
+    if (col) {
+      pct = parseNum($(tds[col.pctNav]).text());
+      shares = parseNum($(tds[col.shares]).text());
+      mv = parseNum($(tds[col.mv]).text());
+    } else if (tds.length >= 9) {
+      pct = parseNum($(tds[6]).text());
+      shares = parseNum($(tds[7]).text());
+      mv = parseNum($(tds[8]).text());
+    } else {
+      pct = parseNum($(tds[4]).text());
+      shares = parseNum($(tds[5]).text());
+      mv = parseNum($(tds[6]).text());
+    }
+    rows.push({
+      seq: Number(seq),
+      stockCode,
+      eastSecid,
+      stockName,
+      pctNav: pct,
+      sharesWan: shares,
+      mvWan: mv,
+    });
+  });
+  return rows;
+}
+
+function parseAllQuartersFromYearPage(html) {
+  const $ = cheerio.load(html, { decodeEntities: false });
+  const sections = [];
+  $("h4.t").each((_, h4) => {
+    const titleText = $(h4).text();
+    const m = titleText.match(/(\d{4})年(\d)季度/);
+    if (!m) return;
+    const year = Number(m[1]);
+    const quarter = Number(m[2]);
+    const periodLabel = `${m[1]}年Q${m[2]}`;
+    const fundNameMatch = $(h4).find("a[href*='fund.eastmoney.com']").first().attr("title");
+    const fundName = fundNameMatch || "";
+    const table = $(h4).nextAll("table").first();
+    if (!table.length) return;
+    const reportDate = parseReportDateFromH4($, h4);
+    const col = columnIndexFromHeaders($, table);
+    const secidList = parseGpdmListFromTable($, table);
+    const rows = parseTableRows($, table, col, secidList);
+    const totalMvWan = rows.reduce((s, r) => s + (r.mvWan ?? 0), 0);
+    sections.push({
+      year,
+      quarter,
+      periodLabel,
+      reportDate,
+      fundName,
+      rows,
+      totalMvWan: Number(totalMvWan.toFixed(2)),
+    });
+  });
+  return sections;
+}
+
+async function fetchYearJjccRaw(code, year) {
+  const url = `https://fundf10.eastmoney.com/FundArchivesDatas.aspx?type=jjcc&code=${encodeURIComponent(
+    code
+  )}&topline=500&year=${year}&month=`;
+  const res = await fetch(url, { headers: { "User-Agent": UA } });
+  if (!res.ok) throw new Error(`EastMoney HTTP ${res.status}`);
+  return res.text();
+}
+
+async function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function columnIndexFromHeaders($, table) {
+  const headers = [];
+  table.find("thead th").each((_, th) => {
+    const t = $(th).text().replace(/\s+/g, "");
+    headers.push(t);
+  });
+  const idx = (name) => {
+    const i = headers.findIndex((h) => h.includes(name));
+    return i;
+  };
+  const nav = idx("占净值");
+  const shares = idx("持股数");
+  const mv = idx("持仓市值");
+  if (nav >= 0 && shares >= 0 && mv >= 0) {
+    return { pctNav: nav, shares: shares, mv };
+  }
+  return null;
+}
+
+async function collectQuarterHoldings(code, maxQuarters = 15, onProgress = null) {
+  const out = [];
+  let fundName = "";
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = now.getMonth() + 1;
+  const skipCurrentYear = month <= 3;
+  for (let y = year; y >= 2000 && out.length < maxQuarters; y--) {
+    if (skipCurrentYear && y === year) continue;
+    if (onProgress) onProgress(`正在获取 ${y} 年数据…`);
+    try {
+      const body = await fetchYearJjccRaw(code, y);
+      await sleep(200);
+      const html = extractHtmlFromApidata(body);
+      if (!html || html.length < 50) continue;
+      const sections = parseAllQuartersFromYearPage(html);
+      for (const sec of sections) {
+        if (out.length >= maxQuarters) break;
+        if (!sec.rows.length) continue;
+        if (!fundName && sec.fundName) fundName = sec.fundName;
+        out.push({
+          year: sec.year,
+          quarter: sec.quarter,
+          periodLabel: sec.periodLabel,
+          reportDate: sec.reportDate || "",
+          rows: sec.rows,
+          totalMvWan: sec.totalMvWan,
+        });
+      }
+    } catch (err) {
+      if (y === year) continue;
+      throw err;
+    }
+  }
+  return { fundName, quarters: out };
+}
+
+/** 透视表：列从左到右为「最新季 → 最旧季」，单元格环比为相对右侧相邻列（上一披露季度）。 */
+function buildPivot(quarters) {
+  const periods = quarters.map((q) => ({
+    key: `${q.year}-Q${q.quarter}`,
+    periodLabel: q.periodLabel,
+    reportDate: q.reportDate || "",
+    totalMvWan: q.totalMvWan,
+  }));
+  const n = periods.length;
+  const byStock = new Map();
+
+  for (const q of quarters) {
+    const pk = `${q.year}-Q${q.quarter}`;
+    for (const r of q.rows) {
+      const sk = `${r.stockCode}|${r.stockName}`;
+      if (!byStock.has(sk)) {
+        byStock.set(sk, {
+          stockCode: r.stockCode,
+          stockName: r.stockName,
+          eastSecid: r.eastSecid || null,
+          byPeriod: new Map(),
+        });
+      } else if (r.eastSecid && !byStock.get(sk).eastSecid) {
+        byStock.get(sk).eastSecid = r.eastSecid;
+      }
+      byStock.get(sk).byPeriod.set(pk, {
+        sharesWan: r.sharesWan,
+        mvWan: r.mvWan,
+        pctNav: r.pctNav,
+      });
+    }
+  }
+
+  const stocks = [];
+  for (const [, v] of byStock) {
+    const cells = [];
+    for (let i = 0; i < n; i++) {
+      const pk = periods[i].key;
+      const raw = v.byPeriod.get(pk);
+      cells.push(raw ? { ...raw } : null);
+    }
+    stocks.push({
+      stockCode: v.stockCode,
+      stockName: v.stockName,
+      eastSecid: v.eastSecid || null,
+      industry: "",
+      pe: null,
+      totalMktCapYi: null,
+      cells,
+    });
+  }
+
+  for (const row of stocks) {
+    for (let i = 0; i < n; i++) {
+      const cur = row.cells[i];
+      if (!cur) continue;
+      const older = i + 1 < n ? row.cells[i + 1] : null;
+      const isOldestCol = i === n - 1;
+      cur.shareChange = comparePivotCell(cur, older, isOldestCol);
+      cur.shareDeltaWan = computeShareDeltaWan(cur, older, isOldestCol);
+    }
+  }
+
+  stocks.sort((a, b) => {
+    const mvA = a.cells[0]?.mvWan ?? 0;
+    const mvB = b.cells[0]?.mvWan ?? 0;
+    if (mvB !== mvA) return mvB - mvA;
+    return a.stockCode.localeCompare(b.stockCode, "zh-CN");
+  });
+
+  return { periods, stocks };
+}
+
+function comparePivotCell(cur, older, isOldestColumn) {
+  if (!cur) return null;
+  if (isOldestColumn) return "base";
+  if (older == null) return "new";
+  const a = cur.sharesWan;
+  const b = older.sharesWan;
+  if (a == null && b == null) return "same";
+  if (a == null || b == null) return "new";
+  if (a > b) return "up";
+  if (a < b) return "down";
+  return "same";
+}
+
+/** 较上季持股变动（万股）：新进按从 0 到本期计为 +本期股数；最旧披露期无对比则为空。 */
+function computeShareDeltaWan(cur, older, isOldestColumn) {
+  if (!cur || cur.sharesWan == null) return null;
+  if (isOldestColumn) return null;
+  const a = cur.sharesWan;
+  if (older == null || older.sharesWan == null) return roundSharesDelta(a);
+  const b = older.sharesWan;
+  if (b == null) return roundSharesDelta(a);
+  return roundSharesDelta(a - b);
+}
+
+function roundSharesDelta(x) {
+  if (x == null || Number.isNaN(x)) return null;
+  return Math.round(x * 10000) / 10000;
+}
+
+function stockCodeToSecid(raw) {
+  const s = String(raw).trim();
+  if (!/^\d+$/.test(s)) return null;
+  if (s.length <= 5) {
+    return `116.${s.padStart(5, "0")}`;
+  }
+  const c = s.padStart(6, "0").slice(-6);
+  if (c.startsWith("688")) return `1.${c}`;
+  const first = c[0];
+  if (first === "6" || first === "5") return `1.${c}`;
+  if (first === "0" || first === "3") return `0.${c}`;
+  return `1.${c}`;
+}
+
+const FETCH_OPTIONS = {
+  headers: {
+    "User-Agent": UA,
+    Referer: "https://quote.eastmoney.com/",
+  },
+};
+
+/**
+ * push2 与 push2his 都请求并合并：push2his 上 f127 常为数字板块代码，行业名称以 push2 文本为准；
+ * 休市时 push2 上 PE/总市值 可能为 0，用 push2his 的非零字段补齐。
+ */
+const EASTMONEY_STOCK_GET_HOSTS = [
+  "https://push2.eastmoney.com",
+  "https://push2his.eastmoney.com",
+];
+
+const STOCK_GET_FIELDS = "f127,f116,f117,f162,f115,f163,f164,f114";
+
+function isPlausibleIndustryName(v) {
+  if (v == null || v === "" || v === "-") return false;
+  if (typeof v === "number" && Number.isFinite(v)) return false;
+  const s = String(v).trim();
+  if (s === "" || s === "-") return false;
+  if (/^-?\d+(\.\d+)?$/.test(s)) return false;
+  return true;
+}
+
+function mergeEastmoneyStockRows(parts) {
+  if (!parts.length) return null;
+  const out = { ...parts[0] };
+  for (let i = 1; i < parts.length; i++) {
+    const r = parts[i];
+    for (const k of Object.keys(r)) {
+      const rv = r[k];
+      if (rv == null || rv === "" || rv === "-") continue;
+      const ov = out[k];
+      if (k === "f127") {
+        if (isPlausibleIndustryName(rv) && !isPlausibleIndustryName(ov)) out.f127 = rv;
+        continue;
+      }
+      if (typeof rv === "number" && typeof ov === "number") {
+        if (ov === 0 && rv !== 0) out[k] = rv;
+        continue;
+      }
+      if (ov == null || ov === "" || ov === "-" || ov === 0) out[k] = rv;
+    }
+  }
+  return out;
+}
+
+async function eastmoneyStockGetData(secid) {
+  const q = `invt=2&fltt=2&secid=${encodeURIComponent(secid)}&fields=${STOCK_GET_FIELDS}`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const parts = [];
+    for (const host of EASTMONEY_STOCK_GET_HOSTS) {
+      try {
+        const res = await fetch(`${host}/api/qt/stock/get?${q}`, FETCH_OPTIONS);
+        if (!res.ok) continue;
+        const j = await res.json();
+        if (j.rc === 0 && j.data) parts.push(j.data);
+      } catch {
+        /* try next host */
+      }
+    }
+    if (parts.length) return mergeEastmoneyStockRows(parts);
+    await sleep(150 * (attempt + 1));
+  }
+  return null;
+}
+
+function parseIndustryFromEastmoneyData(d) {
+  if (!d) return "";
+  const v = d.f127;
+  if (!isPlausibleIndustryName(v)) return "";
+  return String(v).trim();
+}
+
+function parsePeFromEastmoneyData(d) {
+  if (!d) return null;
+  const keys = ["f162", "f163", "f164", "f115", "f114"];
+  for (const key of keys) {
+    let v = d[key];
+    if (v === "-" || v == null || v === "") continue;
+    const n = Number(v);
+    if (!Number.isFinite(n)) continue;
+    let x = n;
+    if (Math.abs(x) > 10000) x = x / 100;
+    if (x !== 0) return x;
+  }
+  return null;
+}
+
+/** 总市值（元）→ 亿元；无 f116 时用 f117（流通市值，同口径元） */
+function parseTotalMktCapYi(d) {
+  if (!d) return null;
+  for (const key of ["f116", "f117"]) {
+    const raw = d[key];
+    if (raw == null || raw === "-" || raw === "") continue;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) continue;
+    return Math.round((n / 1e8) * 100) / 100;
+  }
+  return null;
+}
+
+async function fetchStockMetaFromPush2(secid) {
+  const d = await eastmoneyStockGetData(secid);
+  if (!d) return null;
+  return {
+    industry: parseIndustryFromEastmoneyData(d),
+    pe: parsePeFromEastmoneyData(d),
+    totalMktCapYi: parseTotalMktCapYi(d),
+  };
+}
+
+function parsePeFromConceptHtml(html) {
+  const m = html.match(/PE\s*\(\s*动\s*\)\s*:?\s*<\/td>\s*<td[^>]*class="value"[^>]*>([^<]+)</);
+  if (!m) return null;
+  const s = String(m[1]).trim();
+  if (s === "" || s === "-" || s === "—") return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+function secidToConceptUrl(secid) {
+  if (!secid) return null;
+  const [market, code] = String(secid).split(".");
+  if (!code) return null;
+  const c6 = String(code).padStart(6, "0").slice(-6);
+  const c5 = String(code).padStart(5, "0").slice(-5);
+  if (market === "0") return `https://quote.eastmoney.com/concept/sz${c6}.html`;
+  if (market === "1") return `https://quote.eastmoney.com/concept/sh${c6}.html`;
+  if (market === "116") return `https://quote.eastmoney.com/hk/${c5}.html`;
+  return null;
+}
+
+async function fetchStockMetaFromConcept(secid) {
+  const url = secidToConceptUrl(secid);
+  if (!url) return null;
+  try {
+    const res = await fetch(url, FETCH_OPTIONS);
+    if (!res.ok) return null;
+    const html = await res.text();
+    const bkMatch = html.match(/"bk_name"\s*:\s*"([^"]+)"/);
+    if (bkMatch) {
+      const industry = bkMatch[1].trim();
+      const pe = parsePeFromConceptHtml(html);
+      return { industry, pe };
+    }
+    const linkMatch = html.match(/\[([^\]]+)\]相关个股/);
+    if (linkMatch) {
+      const industry = linkMatch[1].trim();
+      const pe = parsePeFromConceptHtml(html);
+      return { industry, pe };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchStockMeta(secid) {
+  const push2 = await fetchStockMetaFromPush2(secid);
+  if (
+    push2 &&
+    (push2.industry ||
+      (push2.pe != null && Number.isFinite(push2.pe)) ||
+      push2.totalMktCapYi != null)
+  ) {
+    if (!push2.industry) {
+      const concept = await fetchStockMetaFromConcept(secid);
+      if (concept)
+        return {
+          ...push2,
+          industry: concept.industry || "",
+          pe: concept.pe ?? push2.pe ?? null,
+        };
+    }
+    return push2;
+  }
+  const concept = await fetchStockMetaFromConcept(secid);
+  if (concept)
+    return {
+      industry: concept.industry,
+      pe: concept.pe ?? push2?.pe ?? null,
+      totalMktCapYi: push2?.totalMktCapYi ?? null,
+    };
+  return { industry: "", pe: push2?.pe ?? null, totalMktCapYi: push2?.totalMktCapYi ?? null };
+}
+
+const CLIST_FS_A = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:1+t:3";
+const CLIST_FS_HK = "m:116+t:1";
+
+async function fetchPeFromClist(secids) {
+  /** @type {Map<string, { pe: number | null, totalMktCapYi: number | null }>} */
+  const byCode = new Map();
+  const needA = secids.filter((s) => /^[01]\./.test(s));
+  const needHk = secids.filter((s) => /^116\./.test(s));
+  for (const fs of [CLIST_FS_A, CLIST_FS_HK]) {
+    const list = fs === CLIST_FS_A ? needA : needHk;
+    if (!list.length) continue;
+    try {
+      let all = [];
+      for (let pn = 1; pn <= 5; pn++) {
+        const url = `https://push2.eastmoney.com/api/qt/clist/get?pn=${pn}&pz=3000&fs=${encodeURIComponent(
+          fs
+        )}&fields=f12,f14,f116,f117,f162,f115,f163,f164,f127&fid=f162`;
+        const res = await fetch(url, FETCH_OPTIONS);
+        if (!res.ok) break;
+        const j = await res.json();
+        if (j.rc !== 0 || !j.data?.diff) break;
+        const arr = Object.values(j.data.diff);
+        all = all.concat(arr);
+        if (arr.length < 3000) break;
+        await sleep(100);
+      }
+      for (const d of all) {
+        const raw = String(d.f12 || "").trim();
+        if (!raw) continue;
+        const market = fs === CLIST_FS_A ? (raw.startsWith("6") ? "1" : "0") : "116";
+        const code = market === "116" ? raw.padStart(5, "0") : raw.padStart(6, "0");
+        const secid = `${market}.${code}`;
+        const pe = parsePeFromEastmoneyData(d);
+        const totalMktCapYi = parseTotalMktCapYi(d);
+        if (pe != null || totalMktCapYi != null)
+          byCode.set(secid, { pe, totalMktCapYi });
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return byCode;
+}
+
+const CONCURRENCY = 20;
+
+async function fetchPeFromStockGetBatch(secids) {
+  const bySecid = new Map();
+  for (let i = 0; i < secids.length; i += CONCURRENCY) {
+    const chunk = secids.slice(i, i + CONCURRENCY);
+    await Promise.all(
+      chunk.map(async (secid) => {
+        const d = await eastmoneyStockGetData(secid);
+        const pe = parsePeFromEastmoneyData(d);
+        const totalMktCapYi = parseTotalMktCapYi(d);
+        if (pe != null || totalMktCapYi != null) bySecid.set(secid, { pe, totalMktCapYi });
+      })
+    );
+    if (i + CONCURRENCY < secids.length) await sleep(80);
+  }
+  return bySecid;
+}
+
+async function enrichPivotStocks(pivot, onProgress = null) {
+  const stockKeyToStock = new Map(pivot.stocks.map((s) => [`${s.stockCode}|${s.stockName}`, s]));
+  const secidToKeys = new Map();
+  for (const [key, s] of stockKeyToStock) {
+    const secid = s?.eastSecid || stockCodeToSecid(s?.stockCode);
+    if (!secid) continue;
+    if (!secidToKeys.has(secid)) secidToKeys.set(secid, []);
+    secidToKeys.get(secid).push(key);
+  }
+  const secidsToFetch = [...secidToKeys.keys()];
+  const metaByKey = new Map();
+  const total = secidsToFetch.length;
+  for (let i = 0; i < secidsToFetch.length; i += CONCURRENCY) {
+    const chunk = secidsToFetch.slice(i, i + CONCURRENCY);
+    if (onProgress) onProgress(`正在拉取行业信息 (${Math.min(i + CONCURRENCY, total)}/${total})…`);
+    const results = await Promise.all(chunk.map((secid) => fetchStockMeta(secid)));
+    for (let j = 0; j < chunk.length; j++) {
+      const secid = chunk[j];
+      const meta = results[j];
+      for (const key of secidToKeys.get(secid) || [])
+        metaByKey.set(key, {
+          industry: meta.industry ?? "",
+          pe: meta.pe ?? null,
+          totalMktCapYi: meta.totalMktCapYi ?? null,
+        });
+    }
+    if (i + CONCURRENCY < total) await sleep(80);
+  }
+  const missingPe = secidsToFetch.filter((secid) => {
+    const keys = secidToKeys.get(secid) || [];
+    return keys.some((k) => !metaByKey.get(k)?.pe);
+  });
+  if (missingPe.length > 0 && onProgress) onProgress("正在补充 PE 数据…");
+  if (missingPe.length > 0) {
+    const clistPe = await fetchPeFromClist(missingPe);
+    for (const secid of missingPe) {
+      const entry = clistPe.get(secid);
+      if (!entry) continue;
+      for (const key of secidToKeys.get(secid) || []) {
+        const m = metaByKey.get(key) || { industry: "", pe: null, totalMktCapYi: null };
+        metaByKey.set(key, {
+          ...m,
+          pe: entry.pe ?? m.pe,
+          totalMktCapYi: entry.totalMktCapYi ?? m.totalMktCapYi,
+        });
+      }
+    }
+  }
+  const stillNoPe = secidsToFetch.filter((secid) => {
+    const keys = secidToKeys.get(secid) || [];
+    return keys.some((k) => !metaByKey.get(k)?.pe);
+  });
+  if (stillNoPe.length > 0 && onProgress) onProgress("正在按上一交易日补全 PE…");
+  if (stillNoPe.length > 0) {
+    const batchPe = await fetchPeFromStockGetBatch(stillNoPe);
+    for (const secid of stillNoPe) {
+      const entry = batchPe.get(secid);
+      if (!entry) continue;
+      for (const key of secidToKeys.get(secid) || []) {
+        const m = metaByKey.get(key) || { industry: "", pe: null, totalMktCapYi: null };
+        metaByKey.set(key, {
+          ...m,
+          pe: entry.pe ?? m.pe,
+          totalMktCapYi: entry.totalMktCapYi ?? m.totalMktCapYi,
+        });
+      }
+    }
+  }
+  const stillNoCap = secidsToFetch.filter((secid) => {
+    const keys = secidToKeys.get(secid) || [];
+    return keys.some((k) => metaByKey.get(k)?.totalMktCapYi == null);
+  });
+  if (stillNoCap.length > 0 && onProgress) onProgress("正在补全总市值…");
+  if (stillNoCap.length > 0) {
+    const batchCap = await fetchPeFromStockGetBatch(stillNoCap);
+    for (const secid of stillNoCap) {
+      const entry = batchCap.get(secid);
+      if (!entry || entry.totalMktCapYi == null) continue;
+      for (const key of secidToKeys.get(secid) || []) {
+        const m = metaByKey.get(key) || { industry: "", pe: null, totalMktCapYi: null };
+        metaByKey.set(key, { ...m, totalMktCapYi: entry.totalMktCapYi ?? m.totalMktCapYi });
+      }
+    }
+  }
+  const stillNoIndustry = secidsToFetch.filter((secid) => {
+    const keys = secidToKeys.get(secid) || [];
+    return keys.some((k) => !(metaByKey.get(k)?.industry));
+  });
+  if (stillNoIndustry.length > 0 && onProgress) onProgress("正在补全行业…");
+  if (stillNoIndustry.length > 0) {
+    for (let i = 0; i < stillNoIndustry.length; i += CONCURRENCY) {
+      const chunk = stillNoIndustry.slice(i, i + CONCURRENCY);
+      await Promise.all(
+        chunk.map(async (secid) => {
+          const concept = await fetchStockMetaFromConcept(secid);
+          if (!concept?.industry) return;
+          for (const key of secidToKeys.get(secid) || []) {
+            const m = metaByKey.get(key) || { industry: "", pe: null, totalMktCapYi: null };
+            if (!m.industry) metaByKey.set(key, { ...m, industry: concept.industry });
+          }
+        })
+      );
+      if (i + CONCURRENCY < stillNoIndustry.length) await sleep(80);
+    }
+  }
+  for (const s of pivot.stocks) {
+    const key = `${s.stockCode}|${s.stockName}`;
+    const m = metaByKey.get(key) || { industry: "", pe: null, totalMktCapYi: null };
+    s.industry = m.industry || "";
+    s.pe = m.pe;
+    s.totalMktCapYi = m.totalMktCapYi ?? null;
+  }
+}
+
+async function getHoldingsPayload(code, onProgress = null) {
+  const { fundName, quarters } = await collectQuarterHoldings(code, 15, onProgress);
+  if (!quarters.length) return null;
+  if (onProgress) onProgress(`已获取 ${quarters.length} 个季度，正在整理透视表…`);
+  const pivot = buildPivot(quarters);
+  await enrichPivotStocks(pivot, onProgress);
+  if (onProgress) onProgress("即将完成…");
+  return { fundName: fundName || code, quarters, pivot };
+}
+
+app.get("/api/holdings/:code/stream", async (req, res) => {
+  const code = String(req.params.code || "").replace(/\D/g, "");
+  if (!code) {
+    return res.status(400).send("请输入有效的基金代码");
+  }
+  res.setHeader("Content-Type", "application/x-ndjson");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+  const send = (obj) => res.write(JSON.stringify(obj) + "\n");
+  try {
+    const payload = await getHoldingsPayload(code, (msg) => send({ progress: msg }));
+    if (!payload) {
+      send({ error: "未获取到持仓数据" });
+      return res.end();
+    }
+    send({ result: { ...payload, code } });
+  } catch (e) {
+    console.error(e);
+    send({ error: e.message || "服务器错误" });
+  } finally {
+    res.end();
+  }
+});
+
+app.get("/api/holdings/:code/excel", async (req, res) => {
+  const code = String(req.params.code || "").replace(/\D/g, "");
+  if (!code) {
+    return res.status(400).send("请输入有效的基金代码");
+  }
+  try {
+    const payload = await getHoldingsPayload(code);
+    if (!payload) {
+      return res.status(404).send("未获取到持仓数据");
+    }
+    const { buffer, filename } = await buildHoldingsWorkbook({
+      fundName: payload.fundName,
+      code,
+      pivot: payload.pivot,
+    });
+    res.setHeader(
+      "Content-Type",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    );
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`
+    );
+    res.send(buffer);
+  } catch (e) {
+    console.error(e);
+    res.status(500).send(e.message || "导出失败");
+  }
+});
+
+app.get("/api/holdings/:code", async (req, res) => {
+  const code = String(req.params.code || "").replace(/\D/g, "");
+  if (!code) {
+    return res.status(400).json({ error: "请输入有效的基金代码" });
+  }
+  try {
+    const payload = await getHoldingsPayload(code);
+    if (!payload) {
+      return res.status(404).json({
+        error: "未获取到持仓数据，请检查基金代码或该区间是否披露持仓",
+      });
+    }
+    res.json({
+      code,
+      fundName: payload.fundName,
+      quarters: payload.quarters,
+      pivot: payload.pivot,
+    });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message || "服务器错误" });
+  }
+});
+
+app.post("/api/ai/summary", async (req, res) => {
+  const { code, hint } = req.body || {};
+  if (!code) {
+    return res.status(400).json({ error: "缺少 code" });
+  }
+  try {
+    const client = createAIClient();
+    const completion = await client.chat.completions.create({
+      model: "deepseek",
+      messages: [
+        {
+          role: "system",
+          content:
+            "你是基金分析助手。根据用户提供的基金代码与简短提示，用中文给出 2-4 句、务实、不夸大、不构成投资建议的说明。",
+        },
+        {
+          role: "user",
+          content: `基金代码：${code}\n用户备注：${hint || "无"}\n请简要说明如何阅读季度持仓表（股数/市值变化含义）。`,
+        },
+      ],
+      temperature: 0.5,
+      max_tokens: 400,
+    });
+    const text = completion.choices?.[0]?.message?.content?.trim() || "";
+    res.json({ text });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message || "AI 调用失败" });
+  }
+});
+
+app.listen(PORT, () => {
+  console.log(`基金持仓跟踪 http://localhost:${PORT}`);
+});
