@@ -1,16 +1,10 @@
 services:
   - type: web
     name: fund-holdings-tracker
-    runtime: node
-    plan: free
-    region: singapore
-    rootDir: .
-    buildCommand: npm install
-    startCommand: npm start
-    healthCheckPath: /
-    autoDeploy: true
+    runtime: docker
+    dockerfilePath: ./Dockerfile
     envVars:
-      - key: NODE_VERSION
-        value: 20
+      - key: NODE_ENV
+        value: production
       - key: AI_BUILDER_TOKEN
         sync: false
