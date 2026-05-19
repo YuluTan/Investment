@@ -125,8 +125,24 @@ async function fetchHoldingsStream(code) {
   return finalData;
 }
 
-// 打开页面时预热 Render 免费实例，减少首次查询 network error
-fetch("/api/warm").catch(() => {});
+async function warmInstance() {
+  for (let i = 0; i < 15; i++) {
+    try {
+      const r = await fetch("/api/warm", { cache: "no-store" });
+      if (r.ok) return true;
+    } catch {
+      /* retry */
+    }
+    await new Promise((r) => setTimeout(r, 4000));
+  }
+  return false;
+}
+
+warmInstance().then((ok) => {
+  if (!ok) return;
+  setStatus("服务已就绪，可输入基金代码查询", false);
+  setTimeout(() => setStatus("", false), 4000);
+});
 
 form.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -144,15 +160,24 @@ form.addEventListener("submit", async (e) => {
   submit.disabled = true;
 
   try {
+    await warmInstance();
     let finalData;
-    try {
-      finalData = await fetchHoldingsStream(code);
-    } catch (err) {
-      if (!isNetworkError(err)) throw err;
-      setStatus("服务可能正在唤醒（免费版约需 1 分钟），30 秒后自动重试…", false);
-      await new Promise((r) => setTimeout(r, 30000));
-      finalData = await fetchHoldingsStream(code);
+    let lastErr;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        if (attempt > 1) {
+          setStatus(`第 ${attempt} 次重试，正在唤醒服务（约 40 秒）…`, false);
+          await new Promise((r) => setTimeout(r, 40000));
+        }
+        finalData = await fetchHoldingsStream(code);
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (!isNetworkError(err)) throw err;
+      }
     }
+    if (!finalData) throw lastErr || new Error("连接失败");
 
     const nq = finalData.pivot?.periods?.length ?? 0;
     fundTitle.textContent = `${finalData.fundName}（${finalData.code}）· 透视表 ${nq} 个报告期`;
@@ -165,7 +190,7 @@ form.addEventListener("submit", async (e) => {
   } catch (err) {
     if (isNetworkError(err)) {
       setStatus(
-        "连接失败：Render 免费版闲置后会休眠。请先刷新页面等待约 1 分钟，再点查询。",
+        "连接仍失败：请刷新页面，看到「服务已就绪」后再查询；完整行业/PE 请用本地 npm start。",
         true
       );
     } else {

@@ -8,6 +8,9 @@ import { buildHoldingsWorkbook } from "./excelWorkbook.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 const PORT = process.env.PORT || 3000;
+/** Render 等云平台：跳过耗时的行情补全，避免请求超时 */
+const CLOUD_FAST =
+  process.env.RENDER === "true" || process.env.FAST_HOLDINGS === "1";
 
 app.use(express.json());
 
@@ -158,13 +161,23 @@ async function fetchYearJjccRaw(code, year) {
   const url = `https://fundf10.eastmoney.com/FundArchivesDatas.aspx?type=jjcc&code=${encodeURIComponent(
     code
   )}&topline=500&year=${year}&month=`;
-  const res = await fetch(url, { headers: { "User-Agent": UA } });
+  const res = await fetchWithTimeout(url, { headers: { "User-Agent": UA } });
   if (!res.ok) throw new Error(`EastMoney HTTP ${res.status}`);
   return res.text();
 }
 
 async function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+async function fetchWithTimeout(url, options = {}, ms = 20000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try {
+    return await fetch(url, { ...options, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function columnIndexFromHeaders($, table) {
@@ -198,7 +211,7 @@ async function collectQuarterHoldings(code, maxQuarters = 15, onProgress = null)
     if (onProgress) onProgress(`正在获取 ${y} 年数据…`);
     try {
       const body = await fetchYearJjccRaw(code, y);
-      await sleep(200);
+      await sleep(CLOUD_FAST ? 80 : 200);
       const html = extractHtmlFromApidata(body);
       if (!html || html.length < 50) continue;
       const sections = parseAllQuartersFromYearPage(html);
@@ -216,7 +229,7 @@ async function collectQuarterHoldings(code, maxQuarters = 15, onProgress = null)
         });
       }
     } catch (err) {
-      if (y === year) continue;
+      if (y === year || CLOUD_FAST) continue;
       throw err;
     }
   }
@@ -395,7 +408,11 @@ async function eastmoneyStockGetData(secid) {
     const parts = [];
     for (const host of EASTMONEY_STOCK_GET_HOSTS) {
       try {
-        const res = await fetch(`${host}/api/qt/stock/get?${q}`, FETCH_OPTIONS);
+        const res = await fetchWithTimeout(
+          `${host}/api/qt/stock/get?${q}`,
+          FETCH_OPTIONS,
+          15000
+        );
         if (!res.ok) continue;
         const j = await res.json();
         if (j.rc === 0 && j.data) parts.push(j.data);
@@ -479,7 +496,7 @@ async function fetchStockMetaFromConcept(secid) {
   const url = secidToConceptUrl(secid);
   if (!url) return null;
   try {
-    const res = await fetch(url, FETCH_OPTIONS);
+    const res = await fetchWithTimeout(url, FETCH_OPTIONS, 15000);
     if (!res.ok) return null;
     const html = await res.text();
     const bkMatch = html.match(/"bk_name"\s*:\s*"([^"]+)"/);
@@ -546,7 +563,7 @@ async function fetchPeFromClist(secids) {
         const url = `https://push2.eastmoney.com/api/qt/clist/get?pn=${pn}&pz=3000&fs=${encodeURIComponent(
           fs
         )}&fields=f12,f14,f116,f117,f162,f115,f163,f164,f127&fid=f162`;
-        const res = await fetch(url, FETCH_OPTIONS);
+        const res = await fetchWithTimeout(url, FETCH_OPTIONS, 20000);
         if (!res.ok) break;
         const j = await res.json();
         if (j.rc !== 0 || !j.data?.diff) break;
@@ -711,7 +728,12 @@ async function getHoldingsPayload(code, onProgress = null) {
   if (!quarters.length) return null;
   if (onProgress) onProgress(`已获取 ${quarters.length} 个季度，正在整理透视表…`);
   const pivot = buildPivot(quarters);
-  await enrichPivotStocks(pivot, onProgress);
+  if (CLOUD_FAST) {
+    if (onProgress)
+      onProgress("云端快速模式：已生成持仓透视表（行业/PE 需本地查询）…");
+  } else {
+    await enrichPivotStocks(pivot, onProgress);
+  }
   if (onProgress) onProgress("即将完成…");
   return { fundName: fundName || code, quarters, pivot };
 }
@@ -731,6 +753,9 @@ app.get("/api/holdings/:code/stream", async (req, res) => {
       "已连接，开始查询（Render 免费版闲置后首次唤醒约需 1 分钟，请稍候）…",
   });
   if (typeof res.flushHeaders === "function") res.flushHeaders();
+  const heartbeat = setInterval(() => {
+    send({ progress: "仍在处理，请勿关闭页面…" });
+  }, 15000);
   try {
     const payload = await getHoldingsPayload(code, (msg) => send({ progress: msg }));
     if (!payload) {
@@ -742,6 +767,7 @@ app.get("/api/holdings/:code/stream", async (req, res) => {
     console.error(e);
     send({ error: e.message || "服务器错误" });
   } finally {
+    clearInterval(heartbeat);
     res.end();
   }
 });
