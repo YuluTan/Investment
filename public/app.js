@@ -190,7 +190,7 @@ form.addEventListener("submit", async (e) => {
   } catch (err) {
     if (isNetworkError(err)) {
       setStatus(
-        "连接仍失败：请刷新页面，看到「服务已就绪」后再查询；完整行业/PE 请用本地 npm start。",
+        "连接仍失败：请刷新页面，看到「服务已就绪」后再查询（首次约需 1～2 分钟，请勿关闭页面）。",
         true
       );
     } else {
