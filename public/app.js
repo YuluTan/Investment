@@ -85,6 +85,49 @@ function escapeHtml(s) {
     .replace(/"/g, "&quot;");
 }
 
+function isNetworkError(err) {
+  const msg = String(err?.message || err || "").toLowerCase();
+  return (
+    err instanceof TypeError ||
+    msg.includes("network") ||
+    msg.includes("failed to fetch") ||
+    msg.includes("load failed")
+  );
+}
+
+async function fetchHoldingsStream(code) {
+  const res = await fetch(`/api/holdings/${encodeURIComponent(code)}/stream`);
+  if (!res.ok) throw new Error(res.statusText);
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let finalData = null;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() || "";
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const obj = JSON.parse(line);
+        if (obj.progress) setStatus(obj.progress, false);
+        if (obj.error) throw new Error(obj.error);
+        if (obj.result) finalData = obj.result;
+      } catch (parseErr) {
+        if (parseErr instanceof SyntaxError) continue;
+        throw parseErr;
+      }
+    }
+  }
+  if (!finalData) throw new Error("未获取到数据");
+  return finalData;
+}
+
+// 打开页面时预热 Render 免费实例，减少首次查询 network error
+fetch("/api/warm").catch(() => {});
+
 form.addEventListener("submit", async (e) => {
   e.preventDefault();
   const code = codeInput.value.replace(/\D/g, "");
@@ -101,32 +144,15 @@ form.addEventListener("submit", async (e) => {
   submit.disabled = true;
 
   try {
-    const res = await fetch(`/api/holdings/${encodeURIComponent(code)}/stream`);
-    if (!res.ok) throw new Error(res.statusText);
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let finalData = null;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        try {
-          const obj = JSON.parse(line);
-          if (obj.progress) setStatus(obj.progress, false);
-          if (obj.error) throw new Error(obj.error);
-          if (obj.result) finalData = obj.result;
-        } catch (parseErr) {
-          if (parseErr instanceof SyntaxError) continue;
-          throw parseErr;
-        }
-      }
+    let finalData;
+    try {
+      finalData = await fetchHoldingsStream(code);
+    } catch (err) {
+      if (!isNetworkError(err)) throw err;
+      setStatus("服务可能正在唤醒（免费版约需 1 分钟），30 秒后自动重试…", false);
+      await new Promise((r) => setTimeout(r, 30000));
+      finalData = await fetchHoldingsStream(code);
     }
-    if (!finalData) throw new Error("未获取到数据");
 
     const nq = finalData.pivot?.periods?.length ?? 0;
     fundTitle.textContent = `${finalData.fundName}（${finalData.code}）· 透视表 ${nq} 个报告期`;
@@ -137,7 +163,14 @@ form.addEventListener("submit", async (e) => {
     window.__lastCode = finalData.code;
     if (excelBtn) excelBtn.disabled = false;
   } catch (err) {
-    setStatus(err.message || "请求失败", true);
+    if (isNetworkError(err)) {
+      setStatus(
+        "连接失败：Render 免费版闲置后会休眠。请先刷新页面等待约 1 分钟，再点查询。",
+        true
+      );
+    } else {
+      setStatus(err.message || "请求失败", true);
+    }
   } finally {
     submit.disabled = false;
   }

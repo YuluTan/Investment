@@ -10,6 +10,11 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.use(express.json());
+
+app.get("/api/warm", (_req, res) => {
+  res.json({ ok: true });
+});
+
 app.use(express.static(path.join(__dirname, "public")));
 
 const UA =
@@ -719,7 +724,13 @@ app.get("/api/holdings/:code/stream", async (req, res) => {
   res.setHeader("Content-Type", "application/x-ndjson");
   res.setHeader("Cache-Control", "no-cache");
   res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
   const send = (obj) => res.write(JSON.stringify(obj) + "\n");
+  send({
+    progress:
+      "已连接，开始查询（Render 免费版闲置后首次唤醒约需 1 分钟，请稍候）…",
+  });
+  if (typeof res.flushHeaders === "function") res.flushHeaders();
   try {
     const payload = await getHoldingsPayload(code, (msg) => send({ progress: msg }));
     if (!payload) {
