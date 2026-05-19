@@ -11,7 +11,8 @@ const PORT = process.env.PORT || 3000;
 /** Render 等云平台：使用精简的行情补全策略（保留行业/PE/总市值，减少重复请求） */
 const CLOUD_FAST =
   process.env.RENDER === "true" || process.env.FAST_HOLDINGS === "1";
-const META_CONCURRENCY = CLOUD_FAST ? 10 : 20;
+const META_CONCURRENCY = CLOUD_FAST ? 6 : 20;
+const EASTMONEY_UT = "fa5fd4f3c0dca986f3bf6b5d7919a0a2";
 
 app.use(express.json());
 
@@ -404,9 +405,9 @@ function mergeEastmoneyStockRows(parts) {
 }
 
 async function eastmoneyStockGetData(secid, fltt = 2) {
-  const q = `invt=2&fltt=${fltt}&secid=${encodeURIComponent(secid)}&fields=${STOCK_GET_FIELDS}`;
-  const timeoutMs = CLOUD_FAST ? 10000 : 15000;
-  const maxAttempts = CLOUD_FAST ? 1 : 2;
+  const q = `invt=2&fltt=${fltt}&secid=${encodeURIComponent(secid)}&fields=${STOCK_GET_FIELDS}&ut=${EASTMONEY_UT}`;
+  const timeoutMs = CLOUD_FAST ? 18000 : 15000;
+  const maxAttempts = CLOUD_FAST ? 2 : 2;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const parts = (
       await Promise.all(
@@ -458,6 +459,21 @@ async function fetchMetaForSecid(secid) {
   }
   return best;
 }
+
+async function fetchMetaForSecidWithConcept(secid) {
+  let best = await fetchMetaForSecid(secid);
+  if (best.pe != null && best.totalMktCapYi != null && best.industry) return best;
+  const concept = await fetchStockMetaFromConcept(secid);
+  if (concept) {
+    best = mergeMeta(best, {
+      industry: concept.industry || "",
+      pe: concept.pe ?? null,
+      totalMktCapYi: best.totalMktCapYi,
+    });
+  }
+  return best;
+}
+
 
 function parseIndustryFromEastmoneyData(d) {
   if (!d) return "";
@@ -588,7 +604,7 @@ async function fetchPeFromClist(secids, maxPages = 5) {
   const byCode = new Map();
   const needA = secids.filter((s) => /^[01]\./.test(s));
   const needHk = secids.filter((s) => /^116\./.test(s));
-  const pages = CLOUD_FAST ? Math.min(maxPages, 1) : maxPages;
+  const pages = maxPages;
   for (const fs of [CLIST_FS_A, CLIST_FS_HK]) {
     const list = fs === CLIST_FS_A ? needA : needHk;
     if (!list.length) continue;
@@ -597,7 +613,7 @@ async function fetchPeFromClist(secids, maxPages = 5) {
       for (let pn = 1; pn <= pages; pn++) {
         const url = `https://push2.eastmoney.com/api/qt/clist/get?pn=${pn}&pz=3000&fs=${encodeURIComponent(
           fs
-        )}&fields=f12,f14,f116,f117,f162,f115,f163,f164,f127&fid=f162`;
+        )}&fields=f12,f14,f116,f117,f162,f115,f163,f164,f127&fid=f162&ut=${EASTMONEY_UT}`;
         const res = await fetchWithTimeout(url, FETCH_OPTIONS, 20000);
         if (!res.ok) break;
         const j = await res.json();
@@ -650,7 +666,7 @@ async function enrichPivotStocks(pivot, onProgress = null) {
   const secidsToFetch = [...secidToKeys.keys()];
   const metaByKey = new Map();
   const total = secidsToFetch.length;
-  const gapMs = CLOUD_FAST ? 25 : 80;
+  const gapMs = CLOUD_FAST ? 60 : 80;
 
   for (let i = 0; i < secidsToFetch.length; i += META_CONCURRENCY) {
     const chunk = secidsToFetch.slice(i, i + META_CONCURRENCY);
@@ -674,7 +690,7 @@ async function enrichPivotStocks(pivot, onProgress = null) {
   });
   if (needClist.length > 0) {
     if (onProgress) onProgress("正在批量补充 PE / 总市值…");
-    const clistPe = await fetchPeFromClist(needClist, CLOUD_FAST ? 3 : 3);
+    const clistPe = await fetchPeFromClist(needClist, CLOUD_FAST ? 5 : 3);
     for (const secid of needClist) applyClistMeta(metaByKey, secidToKeys, secid, clistPe.get(secid));
   }
 
@@ -685,20 +701,23 @@ async function enrichPivotStocks(pivot, onProgress = null) {
       return m?.pe == null || m?.totalMktCapYi == null;
     });
   });
-  if (CLOUD_FAST && stillNoPeCap.length > 40) stillNoPeCap = stillNoPeCap.slice(0, 40);
   if (stillNoPeCap.length > 0) {
     if (onProgress) onProgress(`正在补全 PE / 总市值 (${stillNoPeCap.length})…`);
     for (let i = 0; i < stillNoPeCap.length; i += META_CONCURRENCY) {
       const chunk = stillNoPeCap.slice(i, i + META_CONCURRENCY);
-      await Promise.all(
-        chunk.map(async (secid) => {
-          const meta = await fetchStockMeta(secid);
-          for (const key of secidToKeys.get(secid) || []) {
-            const m = metaByKey.get(key) || { industry: "", pe: null, totalMktCapYi: null };
-            metaByKey.set(key, mergeMeta(m, meta));
-          }
-        })
+      const metas = await Promise.all(
+        chunk.map((secid) =>
+          CLOUD_FAST ? fetchMetaForSecidWithConcept(secid) : fetchStockMeta(secid)
+        )
       );
+      for (let j = 0; j < chunk.length; j++) {
+        const secid = chunk[j];
+        const meta = metas[j];
+        for (const key of secidToKeys.get(secid) || []) {
+          const m = metaByKey.get(key) || { industry: "", pe: null, totalMktCapYi: null };
+          metaByKey.set(key, mergeMeta(m, meta));
+        }
+      }
       if (i + META_CONCURRENCY < stillNoPeCap.length) await sleep(gapMs);
     }
   }
@@ -707,7 +726,6 @@ async function enrichPivotStocks(pivot, onProgress = null) {
     const keys = secidToKeys.get(secid) || [];
     return keys.some((k) => !(metaByKey.get(k)?.industry));
   });
-  if (CLOUD_FAST && stillNoIndustry.length > 28) stillNoIndustry = stillNoIndustry.slice(0, 28);
 
   if (stillNoIndustry.length > 0) {
     if (onProgress) onProgress(`正在补全行业 (${stillNoIndustry.length})…`);
